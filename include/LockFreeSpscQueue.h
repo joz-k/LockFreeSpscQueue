@@ -90,9 +90,8 @@ public:
 
             iterator& operator++() {
                 ++m_current_ptr;
-                if (m_in_block1 && m_current_ptr == m_block1_end_ptr) {
+                if (m_current_ptr == m_block1_end_ptr) [[unlikely]] {
                     m_current_ptr = m_block2_begin_ptr;
-                    m_in_block1 = false;
                 }
                 return *this;
             }
@@ -107,36 +106,41 @@ public:
 
         private:
             friend struct WriteScope;
-            iterator(std::span<T> b1, std::span<T> b2, bool is_begin)
-                : m_block1_end_ptr(b1.data() + b1.size())
-                , m_block2_begin_ptr(b2.data())
-            {
-                if (is_begin) {
-                    if (!b1.empty()) { // If block1 is not empty, start there.
-                        m_current_ptr = b1.data();
-                        m_in_block1   = true;
-                    } else { // Otherwise, start at block2.
-                        m_current_ptr = b2.data();
-                        m_in_block1   = false;
-                    }
-                } else { // This is the end() sentinel iterator.
-                    m_current_ptr = b2.data() + b2.size();
-                    m_in_block1   = false;
-                }
-            }
+            // When block2 is empty, m_block1_end_ptr is nullptr so operator++ never
+            // triggers a wrap transition. When block2 is non-empty, block1 reaches the
+            // end of the ring buffer (m_block1_end_ptr == base + capacity) and block2
+            // ends strictly before that point (block_size2 <= start_index1 < capacity),
+            // so m_block1_end_ptr stays loop-invariant across both blocks.
+            iterator(pointer current, pointer wrap_at, pointer block2_begin) noexcept
+                : m_current_ptr(current)
+                , m_block1_end_ptr(wrap_at)
+                , m_block2_begin_ptr(block2_begin) {}
 
             pointer m_current_ptr      = nullptr;
             pointer m_block1_end_ptr   = nullptr;
             pointer m_block2_begin_ptr = nullptr;
-            bool m_in_block1 = false;
         };
 
         // --- Making WriteScope a C++20 Range ---
         [[nodiscard]] iterator begin() {
-            return iterator(get_block1(), get_block2(), true);
+            if (m_owner_queue == nullptr || block_size1 == 0) {
+                return {};
+            }
+            T* const base = m_owner_queue->m_buffer.data();
+            T* const b1_begin = base + start_index1;
+            return (block_size2 == 0)
+                ? iterator(b1_begin, nullptr, nullptr)
+                : iterator(b1_begin, b1_begin + block_size1, base + start_index2);
         }
         [[nodiscard]] iterator end() {
-            return iterator(get_block1(), get_block2(), false);
+            if (m_owner_queue == nullptr || block_size1 == 0) {
+                return {};
+            }
+            T* const base = m_owner_queue->m_buffer.data();
+            T* const stop = (block_size2 == 0)
+                ? (base + start_index1 + block_size1)
+                : (base + start_index2 + block_size2);
+            return iterator(stop, nullptr, nullptr);
         }
 
         /** @brief Returns a span representing the first contiguous block to write to. */
@@ -228,9 +232,8 @@ public:
 
             any_iterator& operator++() {
                 ++m_current_ptr;
-                if (m_in_block1 && m_current_ptr == m_block1_end_ptr) {
+                if (m_current_ptr == m_block1_end_ptr) [[unlikely]] {
                     m_current_ptr = m_block2_begin_ptr;
-                    m_in_block1   = false;
                 }
                 return *this;
             }
@@ -241,8 +244,7 @@ public:
             any_iterator(const any_iterator<OtherIsConst>& other)
                 : m_current_ptr(other.m_current_ptr)
                 , m_block1_end_ptr(other.m_block1_end_ptr)
-                , m_block2_begin_ptr(other.m_block2_begin_ptr)
-                , m_in_block1(other.m_in_block1) {}
+                , m_block2_begin_ptr(other.m_block2_begin_ptr) {}
 
             bool operator==(const any_iterator& other) const {
                 // Only the current position needs to be compared.
@@ -253,30 +255,14 @@ public:
             friend struct ReadScope;
             template<bool> friend class any_iterator; // Allow conversion access
 
-            any_iterator(Span b1, Span b2, bool is_begin)
-                : m_block1_end_ptr(b1.data() + b1.size())
-                , m_block2_begin_ptr(b2.data())
-            {
-                if (is_begin) {
-                    if (!b1.empty()) { // If block 1 is not empty, start there.
-                        m_current_ptr = b1.data();
-                        m_in_block1   = true;
-                    } else { // Otherwise, start at block 2.
-                        m_current_ptr = b2.data();
-                        m_in_block1   = false;
-                    }
-                } else { // This is the end() sentinel iterator.
-                    m_current_ptr = b2.data() + b2.size();
-                    m_in_block1   = false;
-                }
-            }
+            any_iterator(pointer current, pointer wrap_at, pointer block2_begin) noexcept
+                : m_current_ptr(current)
+                , m_block1_end_ptr(wrap_at)
+                , m_block2_begin_ptr(block2_begin) {}
 
             pointer m_current_ptr      = nullptr;
             pointer m_block1_end_ptr   = nullptr;
             pointer m_block2_begin_ptr = nullptr;
-            bool m_in_block1           = false;
-
-            template<bool> friend class any_iterator; // Allow conversion access
         };
 
         /** @brief A mutable iterator for the ReadScope, enabling moves. */
@@ -285,16 +271,44 @@ public:
 
         // --- Making ReadScope a C++20 Range (with const and non-const overloads) ---
         [[nodiscard]] iterator begin() {
-            return iterator(get_block1(), get_block2(), true);
+            if (m_owner_queue == nullptr || block_size1 == 0) {
+                return {};
+            }
+            T* const base = m_owner_queue->m_buffer.data();
+            T* const b1_begin = base + start_index1;
+            return (block_size2 == 0)
+                ? iterator(b1_begin, nullptr, nullptr)
+                : iterator(b1_begin, b1_begin + block_size1, base + start_index2);
         }
         [[nodiscard]] iterator end() {
-            return iterator(get_block1(), get_block2(), false);
+            if (m_owner_queue == nullptr || block_size1 == 0) {
+                return {};
+            }
+            T* const base = m_owner_queue->m_buffer.data();
+            T* const stop = (block_size2 == 0)
+                ? (base + start_index1 + block_size1)
+                : (base + start_index2 + block_size2);
+            return iterator(stop, nullptr, nullptr);
         }
         [[nodiscard]] const_iterator begin() const {
-            return const_iterator(get_block1(), get_block2(), true);
+            if (m_owner_queue == nullptr || block_size1 == 0) {
+                return {};
+            }
+            const T* const base = m_owner_queue->m_buffer.data();
+            const T* const b1_begin = base + start_index1;
+            return (block_size2 == 0)
+                ? const_iterator(b1_begin, nullptr, nullptr)
+                : const_iterator(b1_begin, b1_begin + block_size1, base + start_index2);
         }
         [[nodiscard]] const_iterator end() const {
-            return const_iterator(get_block1(), get_block2(), false);
+            if (m_owner_queue == nullptr || block_size1 == 0) {
+                return {};
+            }
+            const T* const base = m_owner_queue->m_buffer.data();
+            const T* const stop = (block_size2 == 0)
+                ? (base + start_index1 + block_size1)
+                : (base + start_index2 + block_size2);
+            return const_iterator(stop, nullptr, nullptr);
         }
 
         // --- Block Accessors with const and non-const Overloads ---
@@ -383,28 +397,40 @@ public:
          */
         bool try_push(const T& item)
         {
-            if (m_items_pushed_count >= m_total_reserved_size) {
+            const size_t pushed = m_items_pushed_count;
+            // m_block1_size <= m_total_reserved_size always holds, so a single
+            // check covers both capacity and block selection on the common path.
+            if (pushed < m_block1_size) [[likely]] {
+                m_block1_data[pushed] = item;
+                m_items_pushed_count = pushed + 1;
+                return true;
+            }
+            if (pushed >= m_total_reserved_size) {
                 return false;
             }
 
-            // Construct a new object in its place by copying.
-            *get_next_slot() = item;
-
-            m_items_pushed_count++;
+            // Construct a new object in its place by copying into block2.
+            m_block2_data[pushed - m_block1_size] = item;
+            m_items_pushed_count = pushed + 1;
             return true;
         }
 
         // Overload for movable types
         bool try_push(T&& item)
         {
-            if (m_items_pushed_count >= m_total_reserved_size) {
+            const size_t pushed = m_items_pushed_count;
+            if (pushed < m_block1_size) [[likely]] {
+                m_block1_data[pushed] = std::move(item);
+                m_items_pushed_count = pushed + 1;
+                return true;
+            }
+            if (pushed >= m_total_reserved_size) {
                 return false;
             }
 
-            // Construct a new object in its place by moving.
-            *get_next_slot() = std::move(item);
-
-            m_items_pushed_count++;
+            // Construct a new object in its place by moving into block2.
+            m_block2_data[pushed - m_block1_size] = std::move(item);
+            m_items_pushed_count = pushed + 1;
             return true;
         }
 
@@ -421,11 +447,15 @@ public:
         bool try_emplace(Args&&... args)
             noexcept(std::is_nothrow_constructible_v<T, Args...>)
         {
-            if (m_items_pushed_count >= m_total_reserved_size) {
+            const size_t pushed = m_items_pushed_count;
+            T* slot_ptr = nullptr;
+            if (pushed < m_block1_size) [[likely]] {
+                slot_ptr = m_block1_data + pushed;
+            } else if (pushed < m_total_reserved_size) {
+                slot_ptr = m_block2_data + (pushed - m_block1_size);
+            } else {
                 return false;
             }
-
-            T* slot_ptr = get_next_slot();
 
             // First, destroy the (potentially moved-from) object in the slot.
             if constexpr (!std::is_trivially_destructible_v<T>) {
@@ -435,7 +465,7 @@ public:
             // Construct the object directly in the queue's memory buffer.
             std::construct_at(slot_ptr, std::forward<Args>(args)...);
 
-            m_items_pushed_count++;
+            m_items_pushed_count = pushed + 1;
             return true;
         }
 
@@ -456,7 +486,9 @@ public:
         WriteTransaction& operator=(const WriteTransaction&) = delete;
         WriteTransaction(WriteTransaction&& other) noexcept
             : m_owner_queue(other.m_owner_queue)
-            , m_block1(other.m_block1), m_block2(other.m_block2)
+            , m_block1_data(other.m_block1_data)
+            , m_block1_size(other.m_block1_size)
+            , m_block2_data(other.m_block2_data)
             , m_total_reserved_size(other.m_total_reserved_size)
             , m_items_pushed_count(other.m_items_pushed_count)
         {
@@ -467,20 +499,19 @@ public:
 
     private:
         friend class LockFreeSpscQueue;
-        WriteTransaction(LockFreeSpscQueue* owner, std::span<T> b1, std::span<T> b2)
+        WriteTransaction(LockFreeSpscQueue* owner,
+                         T* b1_data, size_t b1_size,
+                         T* b2_data, size_t total_reserved) noexcept
             : m_owner_queue(owner)
-            , m_block1(b1), m_block2(b2)
-            , m_total_reserved_size(b1.size() + b2.size()) {}
-
-        T* get_next_slot() {
-            return (m_items_pushed_count < m_block1.size())
-                ? &m_block1[m_items_pushed_count]
-                : &m_block2[m_items_pushed_count - m_block1.size()];
-        }
+            , m_block1_data(b1_data)
+            , m_block1_size(b1_size)
+            , m_block2_data(b2_data)
+            , m_total_reserved_size(total_reserved) {}
 
         LockFreeSpscQueue* m_owner_queue = nullptr;
-        std::span<T> m_block1;
-        std::span<T> m_block2;
+        T* m_block1_data = nullptr;
+        size_t m_block1_size = 0;
+        T* m_block2_data = nullptr;
         size_t m_total_reserved_size = 0;
         size_t m_items_pushed_count  = 0;
     };
@@ -590,12 +621,10 @@ public:
             return std::nullopt;
         }
 
-        auto block1 = m_buffer.subspan(start_index, block_size1);
-        auto block2 = (block_size2 > 0)
-                    ? m_buffer.subspan(start_index2, block_size2)
-                    : std::span<T>{};
-
-        return WriteTransaction(this, block1, block2);
+        T* const base = m_buffer.data();
+        return WriteTransaction(this,
+                                base + start_index, block_size1,
+                                base + start_index2, items_reserved);
     }
 
     /** @brief Returns the total capacity of the queue (the size of the buffer). */
